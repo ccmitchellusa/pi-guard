@@ -1,0 +1,17 @@
+{
+  "_comment": "Copy to ~/.config/pi-guard/config.json (mode 600). No secrets go in this file: token_command prints the credential at run time, outside the sandbox. provider is a Pi models.json provider entry without baseUrl or apiKey.",
+  "upstream": "https://llm.example.com/v1",
+  "token_command": ["/usr/local/bin/print-llm-token"],
+  "token_ttl_seconds": 300,
+  "auth_header": "Authorization",
+  "auth_scheme": "Bearer",
+  "provider_name": "upstream",
+  "provider": {
+    "name": "Example gateway",
+    "api": "openai-completions",
+    "models": [
+      { "id": "example-model", "name": "Example model", "contextWindow": 128000, "maxTokens": 8192 }
+    ]
+  },
+  "default_model": "example-model"
+}

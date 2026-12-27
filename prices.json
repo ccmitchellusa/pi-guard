@@ -1,0 +1,6 @@
+{
+  "_comment": "USD per 1M tokens, read by caps.js. Add one entry per model id you run, copied from your provider's published price list; never estimate. A missing or null entry leaves the cost cap inactive for that model (the turn cap still applies). Optional fields cacheRead and cacheWrite default to the input price.",
+  "currency": "USD",
+  "unit": "per_million_tokens",
+  "models": {}
+}

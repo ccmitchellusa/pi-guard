@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# pi-sandboxed: run one headless Pi delegate inside a macOS Seatbelt sandbox with a scrubbed environment.
+#
+#   pi-sandboxed --ws <workspace> --run <run dir> --model <model id> --rules <rules.md> --brief <brief.md>
+#                [--session-dir <dir>] [--continue] [--ro <path>]... [--precommit-cache ro|none]
+#                [--max-turns <n>] [--max-cost <usd>] [--ledger <csv>] [--config <config.json>]
+#   pi-sandboxed ... --exec -- <command> [args]   run <command> in the identical sandbox instead of Pi (probes)
+#
+# Layers (outermost first):
+#   1. proxy/pi-proxy.py on 127.0.0.1:<random port>, outside the sandbox: the only reachable network. It forwards
+#      only allow-listed paths to the one configured upstream and injects the credential from your token
+#      command; the sandbox holds only a per-run nonce.
+#   2. sandbox-exec -f <run>/sandbox.sb (from sandbox/pi-sandbox.sb): deny-default file, process and network policy.
+#   3. env -i: PATH, HOME (private, <run>/home), TMPDIR (private), LANG, and the guard's PI_GUARD_* settings.
+#   4. pi -ne -e <guard> with --tools read,write,edit,bash,grep,find,ls, --no-mcp and a private --agent-dir.
+# Writes Pi's JSON events to stdout and diagnostics to stderr.
+#
+# Config (default ${PI_GUARD_CONFIG_DIR:-$HOME/.config/pi-guard}/config.json; see config.example.json):
+#   upstream, token_command, token_ttl_seconds   read by the proxy
+#   provider                                     a Pi models.json provider entry; only name, api, compat and
+#                                                models are kept (model-level baseUrl and headers are dropped),
+#                                                and the launcher points it at the proxy with the nonce
+#   provider_name                                the provider key to use (default "upstream")
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+cfg_dir="${PI_GUARD_CONFIG_DIR:-$HOME/.config/pi-guard}"
+config="$cfg_dir/config.json"
+ws="" run="" model="" sdir="" cont="" rules="" brief="" pc_cache="ro" max_turns="" max_cost="" ledger=""; ro=(); exec_cmd=()
+while [ $# -gt 0 ]; do case "$1" in
+  --ws) ws="$2"; shift 2;; --run) run="$2"; shift 2;; --model) model="$2"; shift 2;; --session-dir) sdir="$2"; shift 2;;
+  --continue) cont="--continue"; shift;; --rules) rules="$2"; shift 2;; --brief) brief="$2"; shift 2;;
+  --ro) ro+=("$2"); shift 2;; --precommit-cache) pc_cache="$2"; shift 2;;
+  --max-turns) max_turns="$2"; shift 2;; --max-cost) max_cost="$2"; shift 2;;
+  --ledger) ledger="$2"; shift 2;; --config) config="$2"; cfg_dir="$(cd "$(dirname "$2")" && pwd -P)"; shift 2;;
+  --exec) shift; [ "${1:-}" = "--" ] && shift; exec_cmd=("$@"); break;;
+  *) echo "pi-sandboxed: unknown option $1" >&2; exit 2;; esac; done
+[ "$(uname -s)" = "Darwin" ] || { echo "pi-sandboxed: needs macOS (sandbox-exec)" >&2; exit 2; }
+[ -d "$ws" ] && [ -d "$run" ] || { echo "pi-sandboxed: --ws and --run must be directories" >&2; exit 2; }
+[ ${#exec_cmd[@]} -gt 0 ] || { [ -n "$model" ] && [ -f "$rules" ] && [ -f "$brief" ] || { echo "pi-sandboxed: --model, --rules and --brief are required" >&2; exit 2; }; }
+[ -f "$config" ] || { echo "pi-sandboxed: no config at $config (see config.example.json)" >&2; exit 2; }
+ws="$(cd "$ws" && pwd -P)"; run="$(cd "$run" && pwd -P)"; cfg_dir="$(cd "$cfg_dir" && pwd -P)"
+sdir="${sdir:-$run/session}"; mkdir -p "$sdir"; sdir="$(cd "$sdir" && pwd -P)"
+SYS_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+realp() { python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1"; }
+
+# ---- private dirs (the run dir itself stays read-only to the sandbox: out.jsonl, err.log, brief, args)
+umask 077
+for d in agent agent/bin home tmp; do mkdir -p "$run/$d"; done
+chmod 700 "$run/agent" "$run/home" "$run/tmp"
+
+# ---- toolchains: node (and Pi), python, uv/pnpm, rg/fd (copied into the private agent bin dir)
+node_bin="$(command -v node)"; node_prefix="$(cd "$(dirname "$(realp "$node_bin")")/.." && pwd -P)"
+pi_cli="$(realp "$(command -v pi)")"
+py_bin_dir="$(dirname "$(command -v python3)")"
+py_roots="$(python3 -I -c 'import sys,os;print("\n".join(sorted({os.path.realpath(sys.prefix),os.path.realpath(sys.base_prefix)})))')"
+for t in rg fd; do
+  src="$(PATH="$SYS_PATH" command -v "$t" 2>/dev/null || true)"
+  if [ -n "$src" ] && [ ! -e "$run/agent/bin/$t" ]; then cp -c "$src" "$run/agent/bin/$t" 2>/dev/null || cp "$src" "$run/agent/bin/$t"; fi
+done
+extra_tools=()
+for t in uv pnpm; do p="$(command -v "$t" 2>/dev/null || true)"; [ -n "$p" ] && extra_tools+=("$p"); done
+
+# ---- git: worktrees keep objects/refs in the main repo's common dir; symlinked .venv etc. point outside
+git_rw=(); git_ro=()
+if git -C "$ws" rev-parse --git-dir >/dev/null 2>&1; then
+  for d in "$(git -C "$ws" rev-parse --path-format=absolute --git-common-dir)" "$(git -C "$ws" rev-parse --absolute-git-dir)"; do
+    d="$(cd "$d" && pwd -P)"; case "$d/" in "$ws"/*) ;; *) git_rw+=("$d");; esac
+  done
+fi
+for l in "$ws"/.[!.]* "$ws"/*; do
+  [ -L "$l" ] || continue
+  t="$(realp "$l")"
+  case "$t" in "$HOME"|/|"$HOME/.config"*|"$HOME/.ssh"*|"$HOME/.pi"*|"$cfg_dir"*) continue;; esac
+  [ -e "$t" ] && git_ro+=("$t")
+done
+for p in "${ro[@]+"${ro[@]}"}"; do git_ro+=("$(cd "$p" 2>/dev/null && pwd -P || realp "$p")"); done
+
+# ---- private HOME: git identity and hooks via the user's gitconfig (read-only); no other dotfiles
+printf '[include]\n\tpath = %s\n' "$HOME/.gitconfig" > "$run/home/.gitconfig"
+pc_home=""
+if [ "$pc_cache" = "ro" ] && [ -d "$HOME/.cache/pre-commit" ]; then pc_home="$HOME/.cache/pre-commit"; fi
+
+# ---- proxy (outside the sandbox) with a per-run nonce
+nonce="$(python3 -I -c 'import secrets;print(secrets.token_hex(32))')"
+proxy_pid=""
+cleanup() { [ -n "$proxy_pid" ] && kill "$proxy_pid" 2>/dev/null || true; rm -f "$run/agent/models.json"; }
+trap cleanup EXIT INT TERM
+rm -f "$run/proxy.port"
+printf '%s\n' "$nonce" | env -i PATH="$py_bin_dir:$SYS_PATH" HOME="$HOME" LANG=en_US.UTF-8 \
+  python3 -I "$here/proxy/pi-proxy.py" --config "$config" --ready "$run/proxy.port" --log "$run/proxy.log" \
+  --parent $$ 2>> "$run/proxy.log" &
+proxy_pid=$!
+for _ in $(seq 1 120); do [ -s "$run/proxy.port" ] && break; kill -0 "$proxy_pid" 2>/dev/null || break; sleep 0.5; done
+[ -s "$run/proxy.port" ] || { echo "pi exited: model proxy did not start (see proxy.log; the token command may have failed)" >&2; exit 2; }
+port="$(cat "$run/proxy.port")"
+
+# ---- private agent dir: only the configured provider, pointed at the proxy, authenticated with the nonce
+provider="$(python3 -I - "$config" "$run/agent" "$port" "$nonce" "$model" <<'PY'
+import json, os, sys
+src, agent, port, nonce, model = sys.argv[1:]
+cfg = json.load(open(src, encoding="utf-8"))
+name = cfg.get("provider_name") or "upstream"
+# Only these keys reach the sandbox: headers, apiKey, oauth and baseUrl could carry or fetch credentials.
+prov = {k: v for k, v in (cfg.get("provider") or {}).items() if k in ("name", "api", "compat", "models")}
+prov["models"] = [{k: v for k, v in m.items() if k not in ("baseUrl", "headers")} for m in prov.get("models", []) if isinstance(m, dict)]
+prov.update({"baseUrl": f"http://127.0.0.1:{port}", "apiKey": nonce})
+def write(fname, obj):
+    fd = os.open(os.path.join(agent, fname), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f: json.dump(obj, f, indent=1)
+write("models.json", {"providers": {name: prov}})
+write("settings.json", {"defaultProvider": name, "defaultModel": model or cfg.get("default_model", ""), "quietStartup": True, "packages": []})
+print(name)
+PY
+)"
+[ -n "$rules" ] && cp "$rules" "$run/agent/rules.md"
+
+# ---- per-run sandbox profile
+q() { python3 -I -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$1"; }
+{
+  echo ";; per-run rules (pi-sandboxed)"
+  while IFS= read -r p; do [ -n "$p" ] && echo "(allow file-read* (subpath $(q "$p")))"; done <<< "$py_roots"
+  for p in "${extra_tools[@]+"${extra_tools[@]}"}"; do echo "(allow file-read* (literal $(q "$p")) (literal $(q "$(realp "$p")")))"; done
+  for p in "${git_ro[@]+"${git_ro[@]}"}"; do echo "(allow file-read* (subpath $(q "$p")))"; done
+  for p in "${git_rw[@]+"${git_rw[@]}"}"; do echo "(allow file-read* file-write* (subpath $(q "$p")))"; done
+  [ -n "$pc_home" ] && echo "(allow file-read* (subpath $(q "$pc_home")))" && echo "(allow file-read* file-write* (regex $(q "^$(python3 -I -c 'import re,sys;print(re.escape(sys.argv[1]))' "$pc_home")/(db\\.db(-journal)?|\\.lock)$")))"
+} > "$run/sandbox.extra.sb"
+python3 -I - "$here/sandbox/pi-sandbox.sb" "$run/sandbox.extra.sb" "$run/sandbox.sb" <<'PY'
+import sys
+base, extra, out = sys.argv[1:]
+s = open(base).read()
+assert ";;@EXTRA_RULES@" in s
+open(out, "w").write(s.replace(";;@EXTRA_RULES@", open(extra).read()))
+PY
+
+join() { local IFS=:; echo "$*"; }
+guard_read="$(join "${git_ro[@]+"${git_ro[@]}"}" "${git_rw[@]+"${git_rw[@]}"}")"
+guard_write="$(join "$run/tmp" "${git_rw[@]+"${git_rw[@]}"}")"
+guard_tools="$(join "$node_prefix" $py_roots)"
+sb_path="$run/agent/bin:$node_prefix/bin:$py_bin_dir:$HOME/.local/bin:$SYS_PATH"
+sandbox=(/usr/bin/sandbox-exec -f "$run/sandbox.sb"
+  -D WS="$ws" -D RUN_SESSION="$sdir" -D RUN_AGENT="$run/agent" -D RUN_HOME="$run/home" -D RUN_TMP="$run/tmp"
+  -D GUARD="$here" -D NODE_PREFIX="$node_prefix" -D PROXY_PORT="$port" -D REAL_GITCONFIG="$HOME/.gitconfig"
+  -D CONFIG_DIR="$cfg_dir")
+envs=(env -i PATH="$sb_path" HOME="$run/home" TMPDIR="$run/tmp/" LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TERM=dumb NO_COLOR=1
+  PI_OFFLINE=1 PI_CODING_AGENT_DIR="$run/agent" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1
+  UV_OFFLINE=1 UV_CACHE_DIR="$run/home/.cache/uv" PIP_NO_INDEX=1 npm_config_offline=true ${pc_home:+PRE_COMMIT_HOME="$pc_home"}
+  PI_GUARD_WORKSPACE="$ws" PI_GUARD_READ_ROOTS="$guard_read" PI_GUARD_WRITE_ROOTS="$guard_write"
+  PI_GUARD_TOOL_ROOTS="$guard_tools" PI_GUARD_DENY_ROOTS="$run/agent:$cfg_dir" PI_GUARD_REAL_HOME="$HOME"
+  PI_GUARD_DENY_COMMANDS="${PI_GUARD_DENY_COMMANDS:-}"
+  PI_CAPS_MAX_TURNS="$max_turns" PI_CAPS_MAX_COST="$max_cost" PI_CAPS_MODEL="$model" PI_CAPS_PRICES="$here/prices.json")
+
+# ---- extensions: exactly the guard and the caps, nothing else. Subagent extensions in particular are refused,
+# because a child agent may not inherit the parent's -e guard.
+extensions=("$here" "$here/caps.js")
+for e in "${extensions[@]}"; do
+  case "$e" in "$here"|"$here/caps.js") ;; *) echo "pi exited: extension $e is not allowed in delegated runs" >&2; exit 2;; esac
+  case "$e" in *subagent*) echo "pi exited: subagent extensions must never load in delegated runs" >&2; exit 2;; esac
+done
+for f in "$ws/.pi/settings.json" "$ws/.pi/extensions"; do
+  if [ -e "$f" ] && grep -rqs "subagent" "$f"; then echo "pi exited: the workspace's .pi config names a subagent extension; refusing" >&2; exit 2; fi
+done
+ext_args=(); for e in "${extensions[@]}"; do ext_args+=(-e "$e"); done
+
+cd "$ws"
+if [ ${#exec_cmd[@]} -gt 0 ]; then
+  nice -n 10 "${envs[@]}" "${sandbox[@]}" "${exec_cmd[@]}"; exit $?
+fi
+set +e
+nice -n 10 "${envs[@]}" "${sandbox[@]}" "$node_prefix/bin/node" "$pi_cli" \
+  -p --mode json --no-extensions "${ext_args[@]}" --no-skills --no-prompt-templates --no-themes --no-mcp --no-approve --offline \
+  --tools read,write,edit,bash,grep,find,ls --agent-dir "$run/agent" \
+  --provider "$provider" --model "$model" --session-dir "$sdir" $cont --append-system-prompt "$run/agent/rules.md" \
+  "$(cat "$brief")" < /dev/null
+rc=$?
+# ---- optional usage ledger (month,run,cost,tokens); cost is blank when the model has no price
+if [ -n "$ledger" ] && [ -f "$run/out.jsonl" ]; then
+  python3 -I "$here/tools/usage-ledger.py" "$run/out.jsonl" "$ledger" "$(basename "$run")" || true
+fi
+exit $rc

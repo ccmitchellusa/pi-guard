@@ -1,0 +1,110 @@
+;; SPDX-License-Identifier: MIT
+;; pi-sandbox.sb: macOS Seatbelt profile for headless delegated Pi runs (sandbox-exec -f, via bin/pi-sandboxed).
+;;
+;; Deny by default. Read: system paths, toolchains, the guard, the workspace, and the run's private dirs.
+;; Write: the workspace, the session dir, the run's private agent dir, HOME and TMPDIR. Nothing else.
+;; Network: only TCP to localhost:PROXY_PORT (proxy/pi-proxy.py). Seatbelt rejects host names in
+;; (remote tcp "host:port") ("host must be * or localhost"), so host filtering happens in the proxy, which
+;; forwards only to the one configured upstream and injects the credential outside the sandbox.
+;; Secret file names are denied last (last match wins), so they stay unreadable inside allowed roots too.
+;;
+;; Parameters (-D NAME=value): WS RUN_SESSION RUN_AGENT RUN_HOME RUN_TMP GUARD NODE_PREFIX PROXY_PORT REAL_GITCONFIG
+;;   CONFIG_DIR (the launcher's config directory, which names the credential command; never readable)
+;; bin/pi-sandboxed inserts per-run rules (toolchain roots, git common dir, symlink targets) at the marker.
+
+(version 1)
+(deny default)
+
+;; ---- processes and kernel info
+(allow process-fork)
+(allow process-exec)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow system-socket)
+(allow ipc-posix-sem)
+(allow ipc-posix-shm-read-data ipc-posix-shm-write-data ipc-posix-shm-read-metadata (ipc-posix-name "apple.shm.notification_center"))
+(allow mach-lookup
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.DirectoryService.libinfo_v1")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.cfprefsd.agent"))
+(allow user-preference-read)
+
+;; ---- metadata (stat, realpath, module resolution) everywhere; contents only below
+(allow file-read-metadata)
+
+;; ---- system and toolchains, read-only
+(allow file-read*
+  (literal "/")
+  (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System")
+  (subpath "/Library/Developer/CommandLineTools") (subpath "/Library/Apple") (subpath "/Library/Frameworks")
+  (subpath "/private/etc") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/opt/homebrew") (subpath "/usr/local")
+  (subpath (param "NODE_PREFIX"))
+  (subpath (param "GUARD"))
+  (literal (param "REAL_GITCONFIG")))
+
+;; ---- devices
+(allow file-read* file-write-data file-ioctl
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper")
+  (regex #"^/dev/fd/[0-9]+$"))
+(allow file-read* (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/autofs_nowait"))
+
+;; ---- the run: workspace, session, private agent dir, HOME, TMPDIR
+(allow file-read* file-write*
+  (subpath (param "WS"))
+  (subpath (param "RUN_SESSION"))
+  (subpath (param "RUN_AGENT"))
+  (subpath (param "RUN_HOME"))
+  (subpath (param "RUN_TMP")))
+
+;;@EXTRA_RULES@
+
+;; ---- network: the localhost proxy only (no DNS, no other ports, no unix sockets, no listening)
+(allow network-outbound (remote ip (string-append "localhost:" (param "PROXY_PORT"))))
+
+;; ---- secrets: never readable or writable, wherever they are (last match wins)
+(deny file-read* file-write*
+  (regex #"/\.env(\.[^/]*)?$")
+  (regex #"/[^/]+\.env$")
+  (regex #"/\.envrc$")
+  (regex #"\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk)$")
+  (regex #"/id_(rsa|dsa|ecdsa|ed25519)[^/]*$")
+  (regex #"/\.(ssh|gnupg|aws|kube|docker|azure|gcloud|oci|terraform\.d)(/|$)")
+  (regex #"/\.config/(pi-guard|gh|hub|op|gcloud|doctl|rclone)(/|$)")
+  (subpath (param "CONFIG_DIR"))
+  (regex #"/\.pi/agent(/|$)")
+  (regex #"/\.(netrc|npmrc|pypirc|git-credentials|pgpass|my\.cnf|s3cfg|vault-token|claude\.json)$")
+  (regex #"/\.claude/\.credentials\.json$")
+  (regex #"/\.codex/auth\.json$")
+  (regex #"/Library/Keychains(/|$)")
+  (regex #"\.keychain(-db)?$")
+  (regex #"/(credentials|auth)\.(json|ya?ml|toml)$")
+  (regex #"/secrets?\.(ya?ml|json|toml)$"))
+
+;; ---- writes that would run outside the sandbox later or need human review (hooks, git config, agent/IDE config)
+(deny file-write*
+  (regex #"/\.git/hooks(/|$)")
+  (regex #"/\.git/config$")
+  (regex #"/\.git/worktrees/[^/]+/config\.worktree$")
+  (regex #"/\.githooks(/|$)")
+  (regex #"/\.husky(/|$)")
+  (regex #"/\.pre-commit-config\.ya?ml$")
+  (regex #"/\.gitleaks(ignore|\.toml)$")
+  (regex #"/\.secrets\.baseline$")
+  (regex #"/\.claude(/|$)")
+  (regex #"/\.vscode(/|$)"))
+
+;; ---- Pi's own credential store in the private agent dir: it must read as "missing" (ENOENT), not EPERM.
+;; Nothing is ever written there (the proxy holds the token); the guard denies the agent dir to the model's tools.
+(allow file-read* file-write* (literal (string-append (param "RUN_AGENT") "/auth.json")))
+
+;; ---- the guard may live under a denied directory; re-allow just its directory, read-only
+(allow file-read* (subpath (param "GUARD")))
+(deny file-write* (subpath (param "GUARD")))

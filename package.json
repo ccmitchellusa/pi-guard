@@ -1,0 +1,33 @@
+{
+  "name": "pi-guard",
+  "version": "0.1.0",
+  "description": "Default-deny tool and bash-command guard, turn and cost caps, and a macOS Seatbelt launcher for headless Pi coding-agent runs.",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "shell.js",
+    "caps.js",
+    "prices.json",
+    "sandbox/",
+    "bin/",
+    "proxy/",
+    "tools/",
+    "config.example.json"
+  ],
+  "keywords": [
+    "pi",
+    "coding-agent",
+    "sandbox",
+    "seatbelt",
+    "guard",
+    "security"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.mjs' && python3 -I -m unittest discover -s test -p 'test_*.py'"
+  }
+}
